@@ -51,10 +51,18 @@ class KPISimulator:
         self._regime_streak = 1
         return KPISnapshot(week=0, regime=regime, values=dict(self._current_kpis), noisy_signal=noisy)
 
-    def step(self, week: int, current_regime: str, policy_effect: Dict[str, float]) -> Tuple[str, KPISnapshot]:
+    def step(
+        self,
+        week: int,
+        current_regime: str,
+        policy_effect: Dict[str, float],
+        forced_regime: str | None = None,
+    ) -> Tuple[str, KPISnapshot]:
         """Advance one week. Returns (new_regime, snapshot)."""
         # Regime transition
-        if self._regime_streak >= 3:
+        if forced_regime is not None:
+            next_regime = forced_regime
+        elif self._regime_streak >= 3:
             next_regime = _transition_regime(current_regime, self.rng)
         else:
             # Hysteresis: regimes tend to persist in early streaks

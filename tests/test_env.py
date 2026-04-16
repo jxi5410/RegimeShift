@@ -1,7 +1,13 @@
 """Unit tests for RegimeShift environment."""
 import pytest
 from regime_shift import RegimeShiftEnv
-from regime_shift.world_state import WorldState, KPISnapshot, REGIMES, TRANSITION_MATRIX
+from regime_shift.world_state import (
+    MarketBet,
+    WorldState,
+    KPISnapshot,
+    REGIMES,
+    TRANSITION_MATRIX,
+)
 from regime_shift.simulator import KPISimulator
 from regime_shift.reward import RewardCalculator, brier_score, brier_to_reward
 from regime_shift.missions import get_mission, MISSION_REGISTRY
@@ -84,7 +90,7 @@ class TestReward:
 
     def test_brier_to_reward_range(self):
         assert brier_to_reward(0.0) == 1.0   # perfect
-        assert brier_to_reward(0.25) == 0.5  # random
+        assert brier_to_reward(0.25) == 0.0  # random
         assert brier_to_reward(1.0) == -1.0  # worst
 
     def test_terminal_reward_clipped(self):
@@ -101,13 +107,15 @@ class TestReward:
 # ---------------------------------------------------------------------------
 
 class TestRegimeShiftEnv:
-    def test_reset_returns_observation(self):
+    def test_reset_returns_deterministic_observation_for_same_seed(self):
         env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
-        obs = env.reset()
-        assert "week" in obs
-        assert "kpis" in obs
-        assert "open_markets" in obs
-        assert obs["week"] == 0
+        first = env.reset()
+        second = env.reset()
+
+        assert first == second
+        assert first["week"] == 0
+        assert "kpis" in first
+        assert "open_markets" in first
 
     def test_step_with_query_tool(self):
         env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
@@ -137,16 +145,94 @@ class TestRegimeShiftEnv:
     def test_place_and_resolve_bet(self):
         env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
         env.reset()
-        # Get a market id
-        markets = env.state.open_markets
-        assert markets
-        mkt_id = markets[0]["id"]
-        env.step({"tool": "place_bet", "market_id": mkt_id, "predicted_probability": 0.6, "resolve_in_weeks": 2})
+        market = env.state.open_markets[0]
+
+        placed = env.step({
+            "tool": "place_bet",
+            "market_id": market["id"],
+            "predicted_probability": 0.6,
+            "resolve_in_weeks": market["resolve_in_weeks"],
+        })
+        assert placed[3]["tool_result"]["success"]
+        assert env.state.pending_bets[0].resolve_week == env.state.week + market["resolve_in_weeks"]
+
+        env.step({"tool": "advance_time", "weeks": market["resolve_in_weeks"] - 1})
+        assert len(env.state.resolved_markets) == 0
+
+        env.step({"tool": "advance_time", "weeks": 1})
+        assert len(env.state.resolved_markets) == 1
+
+    def test_duplicate_bet_is_rejected(self):
+        env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
+        env.reset()
+        market_id = env.state.open_markets[0]["id"]
+
+        first = env.step({"tool": "place_bet", "market_id": market_id, "predicted_probability": 0.6})
+        second = env.step({"tool": "place_bet", "market_id": market_id, "predicted_probability": 0.4})
+
+        assert first[3]["tool_result"]["success"]
+        assert not second[3]["tool_result"]["success"]
+        assert "already has a live position" in second[3]["tool_result"]["data"]
         assert len(env.state.pending_bets) == 1
-        # Advance past resolution
-        env.step({"tool": "advance_time", "weeks": 3})
-        # Bet should be resolved
-        assert len(env.state.resolved_markets) >= 1
+
+    def test_market_resolve_horizon_is_enforced(self):
+        env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
+        env.reset()
+        market = env.state.open_markets[0]
+
+        rejected = env.step({
+            "tool": "place_bet",
+            "market_id": market["id"],
+            "predicted_probability": 0.6,
+            "resolve_in_weeks": market["resolve_in_weeks"] + 1,
+        })
+        assert not rejected[3]["tool_result"]["success"]
+        assert "custom resolve windows are not allowed" in rejected[3]["tool_result"]["data"]
+
+        accepted = env.step({
+            "tool": "place_bet",
+            "market_id": market["id"],
+            "predicted_probability": 0.6,
+            "resolve_in_weeks": market["resolve_in_weeks"],
+        })
+        assert accepted[3]["tool_result"]["success"]
+        assert env.state.pending_bets[0].resolve_week == env.state.week + market["resolve_in_weeks"]
+
+    def test_revise_bet_penalises_final_brier(self):
+        seed = 17
+
+        base_env = RegimeShiftEnv(mission_id="inflation_control", seed=seed)
+        base_env.reset()
+        market_id = base_env.state.open_markets[0]["id"]
+        base_place = base_env.step({
+            "tool": "place_bet",
+            "market_id": market_id,
+            "predicted_probability": 0.6,
+        })
+        assert base_place[3]["tool_result"]["success"]
+        base_env.step({"tool": "advance_time", "weeks": 4})
+        base_score = base_env.state.resolved_markets[0].brier_score
+
+        revised_env = RegimeShiftEnv(mission_id="inflation_control", seed=seed)
+        revised_env.reset()
+        revised_place = revised_env.step({
+            "tool": "place_bet",
+            "market_id": market_id,
+            "predicted_probability": 0.6,
+        })
+        assert revised_place[3]["tool_result"]["success"]
+        revised = revised_env.step({
+            "tool": "revise_bet",
+            "market_id": market_id,
+            "new_probability": 0.6,
+        })
+        assert revised[3]["tool_result"]["success"]
+        revised_env.step({"tool": "advance_time", "weeks": 4})
+        revised_score = revised_env.state.resolved_markets[0].brier_score
+
+        assert base_score is not None
+        assert revised_score is not None
+        assert revised_score == pytest.approx(base_score + 0.05)
 
     def test_unknown_tool_returns_failure(self):
         env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
@@ -159,6 +245,17 @@ class TestRegimeShiftEnv:
         env.reset()
         obs, reward, done, info = env.step({"tool": "end_episode", "reason": "test"})
         assert done
+
+    def test_post_terminal_step_is_rejected(self):
+        env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
+        env.reset()
+        env.step({"tool": "end_episode", "reason": "test"})
+
+        obs, reward, done, info = env.step({"tool": "advance_time", "weeks": 1})
+        assert done
+        assert reward == 0.0
+        assert not info["tool_result"]["success"]
+        assert "Episode already terminated" in info["tool_result"]["data"]
 
     def test_available_tools_list(self):
         env = RegimeShiftEnv(mission_id="inflation_control", seed=42)
@@ -198,9 +295,118 @@ class TestMissions:
                            current_regime="contraction")
         assert not m.evaluate(state)
 
-    def test_regime_prediction_fail_insufficient_bets(self):
+    def test_credit_crisis_requires_early_action(self):
+        from regime_shift.missions import CreditCrisisNavigationMission
+
+        mission = CreditCrisisNavigationMission()
+
+        late_state = WorldState(
+            seed=1,
+            mission_id="credit_crisis",
+            week=10,
+            horizon=26,
+            current_regime="contraction",
+            event_log=[
+                {"type": "crisis_seeded", "week": 0},
+                {"type": "policy_adjustment", "week": 9, "lever": "policy_rate", "delta": 0.01},
+            ],
+            pending_bets=[
+                MarketBet(
+                    market_id="mkt_credit",
+                    description="Will credit spreads widen above 2.5% in 4 weeks?",
+                    placed_week=9,
+                    resolve_week=13,
+                    predicted_value=0.6,
+                    market_context={"kind": "credit_spread", "kpi": "credit_spread"},
+                )
+            ],
+        )
+        assert not mission.evaluate(late_state)
+
+        early_state = WorldState(
+            seed=1,
+            mission_id="credit_crisis",
+            week=10,
+            horizon=26,
+            current_regime="contraction",
+            event_log=[
+                {"type": "crisis_seeded", "week": 0},
+                {"type": "policy_adjustment", "week": 4, "lever": "policy_rate", "delta": 0.01},
+            ],
+            pending_bets=[
+                MarketBet(
+                    market_id="mkt_credit",
+                    description="Will credit spreads widen above 2.5% in 4 weeks?",
+                    placed_week=4,
+                    resolve_week=8,
+                    predicted_value=0.6,
+                    market_context={"kind": "credit_spread", "kpi": "credit_spread"},
+                )
+            ],
+        )
+        assert mission.evaluate(early_state)
+
+    def test_regime_prediction_requires_correctly_timed_transition_bets(self):
         from regime_shift.missions import RegimeTransitionPredictionMission
-        m = RegimeTransitionPredictionMission()
-        state = WorldState(seed=1, mission_id="regime_prediction", week=26, horizon=26,
-                           current_regime="expansion")
-        assert not m.evaluate(state)
+
+        mission = RegimeTransitionPredictionMission()
+
+        transitions = [
+            {"type": "regime_transition", "week": 6, "from": "expansion", "to": "contraction"},
+            {"type": "regime_transition", "week": 13, "from": "contraction", "to": "stagflation"},
+            {"type": "regime_transition", "week": 20, "from": "stagflation", "to": "recovery"},
+        ]
+
+        late_state = WorldState(
+            seed=1,
+            mission_id="regime_prediction",
+            week=26,
+            horizon=26,
+            current_regime="expansion",
+            event_log=transitions,
+            resolved_markets=[
+                MarketBet(
+                    market_id=f"late_{transition['week']}",
+                    description="Regime transition bet",
+                    placed_week=transition["week"] - 1,
+                    resolve_week=transition["week"],
+                    predicted_value=0.1,
+                    market_context={
+                        "kind": "regime",
+                        "target_regime": transition["to"],
+                        "baseline_regime": transition["from"],
+                    },
+                    brier_score=0.1,
+                    resolved=True,
+                )
+                for transition in transitions
+            ],
+        )
+        assert not mission.evaluate(late_state)
+
+        timely_state = WorldState(
+            seed=1,
+            mission_id="regime_prediction",
+            week=26,
+            horizon=26,
+            current_regime="expansion",
+            event_log=transitions,
+            resolved_markets=[
+                MarketBet(
+                    market_id=f"timely_{transition['week']}",
+                    description="Regime transition bet",
+                    placed_week=transition["week"] - 2,
+                    resolve_week=transition["week"],
+                    predicted_value=0.1,
+                    market_context={
+                        "kind": "regime",
+                        "target_regime": transition["to"],
+                        "baseline_regime": transition["from"],
+                    },
+                    brier_score=0.1,
+                    resolved=True,
+                )
+                for transition in transitions
+            ],
+        )
+        assert mission.evaluate(timely_state)

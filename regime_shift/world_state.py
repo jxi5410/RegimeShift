@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -117,9 +117,11 @@ class MarketBet:
     placed_week: int
     resolve_week: int
     predicted_value: float   # agent's probability / point forecast
+    market_context: Dict[str, Any] = field(default_factory=dict)
     actual_value: Optional[float] = None
     resolved: bool = False
     brier_score: Optional[float] = None
+    revision_count: int = 0
 
 
 @dataclass
@@ -136,6 +138,7 @@ class WorldState:
     pending_bets: List[MarketBet] = field(default_factory=list)
     policy_levers: Dict[str, float] = field(default_factory=dict)
     news_feed: List[str] = field(default_factory=list)
+    event_log: List[Dict[str, Any]] = field(default_factory=list)
     tool_call_count: int = 0
     episode_done: bool = False
     collapse_triggered: bool = False
@@ -153,14 +156,16 @@ class WorldState:
         scores = [b.brier_score for b in self.resolved_markets if b.brier_score is not None]
         return sum(scores) / len(scores) if scores else 0.0
 
-    def to_observation_dict(self) -> Dict:
+    def to_observation_dict(self, observation_rng: Optional[random.Random] = None) -> Dict:
         """Return a serialisable observation for the agent."""
         latest = self.latest_kpis()
+        if observation_rng is None:
+            observation_rng = random.Random(f"{self.seed}:{self.week}:{self.tool_call_count}")
         return {
             "week": self.week,
             "horizon": self.horizon,
             "mission_id": self.mission_id,
-            "regime_hint": self.current_regime if random.random() > 0.3 else "unknown",
+            "regime_hint": self.current_regime if observation_rng.random() > 0.3 else "unknown",
             "kpis": latest.noisy_signal if latest else {},
             "open_markets": self.open_markets,
             "news_feed": self.news_feed[-5:],

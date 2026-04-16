@@ -16,12 +16,18 @@ def run_active_baseline(mission_id: str, seed: int) -> dict:
 
     total_reward = 0.0
     done = False
-    week = 0
     investigate_counter = 0
+    force_advance = False
+    step_count = 0
 
     while not done:
+        if force_advance:
+            tool, kwargs = "advance_time", {"weeks": 1}
+            force_advance = False
+            investigate_counter = 0
+
         # Phase 1: Investigate (first 3 tool calls per week)
-        if investigate_counter < 3:
+        elif investigate_counter < 3:
             if investigate_counter == 0:
                 tool, kwargs = "query_kpi_history", {"kpi": "inflation", "lookback_weeks": 4}
             elif investigate_counter == 1:
@@ -59,10 +65,11 @@ def run_active_baseline(mission_id: str, seed: int) -> dict:
             kpis = obs.get("kpis", {})
             inflation = kpis.get("inflation", 0.02)
 
-            # Policy intervention if inflation too high
+            # Apply at most one policy action before forcing the next weekly advance.
             if inflation > 0.05:
                 tool = "adjust_policy_lever"
                 kwargs = {"lever": "policy_rate", "delta": 0.005}
+                force_advance = True
             else:
                 tool = "advance_time"
                 kwargs = {"weeks": 1}
@@ -70,6 +77,9 @@ def run_active_baseline(mission_id: str, seed: int) -> dict:
 
         obs, reward, done, info = env.step({"tool": tool, **kwargs})
         total_reward += reward
+        step_count += 1
+        if step_count >= 500:
+            break
 
     return {
         "mission": mission_id,
@@ -80,6 +90,7 @@ def run_active_baseline(mission_id: str, seed: int) -> dict:
         "collapse": env.state.collapse_triggered,
         "resolved_bets": len(env.state.resolved_markets),
         "cumulative_brier": round(env.state.cumulative_brier(), 4),
+        "completed": done,
     }
 
 
@@ -95,7 +106,8 @@ if __name__ == "__main__":
             print(f"  {result['mission']} seed={result['seed']}: "
                   f"reward={result['total_reward']:.3f} "
                   f"brier={result['cumulative_brier']:.3f} "
-                  f"collapse={result['collapse']}")
+                  f"collapse={result['collapse']} "
+                  f"completed={result['completed']}")
     print(f"\nBaseline stats: mean={statistics.mean(rewards):.3f} "
           f"stdev={statistics.stdev(rewards):.3f} "
           f"min={min(rewards):.3f} max={max(rewards):.3f}")

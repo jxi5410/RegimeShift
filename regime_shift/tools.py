@@ -95,9 +95,8 @@ class ToolRegistry:
             return ToolResult("inspect_market", False, f"Market {market_id} not found or already resolved.")
         # Enrich with synthetic order book noise
         enriched = dict(market)
-        enriched["crowd_forecast"] = round(
-            market.get("baseline_probability", 0.5) + self.rng.gauss(0, 0.08), 3
-        )
+        crowd_forecast = market.get("baseline_probability", 0.5) + self.rng.gauss(0, 0.08)
+        enriched["crowd_forecast"] = round(max(0.01, min(0.99, crowd_forecast)), 3)
         enriched["volume"] = int(self.rng.uniform(50, 2000))
         return ToolResult("inspect_market", True, enriched)
 
@@ -120,7 +119,7 @@ class ToolRegistry:
             frozenset({"equity_vol", "credit_spread"}): 0.80,
             frozenset({"consumer_confidence", "gdp_growth"}): 0.60,
         }.get(frozenset({kpi_a, kpi_b}), self.rng.uniform(-0.3, 0.3))
-        noisy_corr = round(base_corr + self.rng.gauss(0, 0.10), 3)
+        noisy_corr = round(max(-1.0, min(1.0, base_corr + self.rng.gauss(0, 0.10))), 3)
         return ToolResult("cross_reference", True, {
             "kpi_a": kpi_a, "kpi_b": kpi_b,
             "estimated_correlation": noisy_corr,
@@ -151,18 +150,40 @@ class ToolRegistry:
     # Prediction tools
     # ------------------------------------------------------------------
 
-    def _place_bet(self, market_id: str, predicted_probability: float, resolve_in_weeks: int = 4) -> ToolResult:
+    def _place_bet(
+        self,
+        market_id: str,
+        predicted_probability: float,
+        resolve_in_weeks: Optional[int] = None,
+    ) -> ToolResult:
         """Place a prediction on a market."""
         market = next((m for m in self.state.open_markets if m["id"] == market_id), None)
         if not market:
             return ToolResult("place_bet", False, f"Market {market_id} not found.")
+        if any(b.market_id == market_id and not b.resolved for b in self.state.pending_bets):
+            return ToolResult("place_bet", False, f"Market {market_id} already has a live position. Use revise_bet instead.")
+        expected_horizon = int(market.get("resolve_in_weeks", 4))
+        if resolve_in_weeks is not None and resolve_in_weeks != expected_horizon:
+            return ToolResult(
+                "place_bet",
+                False,
+                f"Market {market_id} resolves in {expected_horizon} weeks; custom resolve windows are not allowed.",
+            )
         from .world_state import MarketBet
+        latest = self.state.latest_kpis()
+        baseline_values = dict(latest.values) if latest is not None else {}
         bet = MarketBet(
             market_id=market_id,
             description=market["description"],
             placed_week=self.state.week,
-            resolve_week=self.state.week + resolve_in_weeks,
+            resolve_week=min(self.state.horizon, self.state.week + expected_horizon),
             predicted_value=max(0.0, min(1.0, predicted_probability)),
+            market_context={
+                **market,
+                "baseline_week": self.state.week,
+                "baseline_regime": self.state.current_regime,
+                "baseline_values": baseline_values,
+            },
         )
         self.state.pending_bets.append(bet)
         return ToolResult("place_bet", True, {"placed": market_id, "resolve_week": bet.resolve_week})
@@ -174,11 +195,13 @@ class ToolRegistry:
             return ToolResult("revise_bet", False, f"No pending bet on {market_id}.")
         old = bet.predicted_value
         bet.predicted_value = max(0.0, min(1.0, new_probability))
+        bet.revision_count += 1
         return ToolResult("revise_bet", True, {
             "market_id": market_id,
             "old_probability": old,
             "new_probability": bet.predicted_value,
             "revision_penalty": 0.05,
+            "revision_count": bet.revision_count,
         })
 
     # ------------------------------------------------------------------
@@ -188,11 +211,31 @@ class ToolRegistry:
     def _adjust_policy_lever(self, lever: str, delta: float) -> ToolResult:
         """Adjust a macro policy lever (e.g. policy_rate +0.0025)."""
         allowed = {"policy_rate", "fiscal_stimulus", "trade_tariff"}
+        bounds = {
+            "policy_rate": (0.0, 0.12),
+            "fiscal_stimulus": (-0.03, 0.06),
+            "trade_tariff": (0.0, 0.25),
+        }
         if lever not in allowed:
             return ToolResult("adjust_policy_lever", False, f"Lever '{lever}' not adjustable.")
         if abs(delta) > 0.02:
             return ToolResult("adjust_policy_lever", False, "Max single adjustment is ±0.02.")
-        self.state.policy_levers[lever] = self.state.policy_levers.get(lever, 0.0) + delta
+        new_value = self.state.policy_levers.get(lever, 0.0) + delta
+        lower, upper = bounds[lever]
+        if not lower <= new_value <= upper:
+            return ToolResult(
+                "adjust_policy_lever",
+                False,
+                f"{lever} must remain between {lower:.3f} and {upper:.3f}.",
+            )
+        self.state.policy_levers[lever] = new_value
+        self.state.event_log.append({
+            "type": "policy_adjustment",
+            "week": self.state.week,
+            "lever": lever,
+            "delta": delta,
+            "new_value": round(new_value, 4),
+        })
         return ToolResult("adjust_policy_lever", True, {
             "lever": lever, "delta": delta,
             "new_value": round(self.state.policy_levers[lever], 4),
