@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: regime-shift
+Version: 0.1.0
+Summary: RegimeShift: A long-horizon causal RL environment for frontier model benchmarking
+Author: jxi5410
+Requires-Python: >=3.9
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+Dynamic: author
+Dynamic: provides-extra
+Dynamic: requires-python
+Dynamic: summary
